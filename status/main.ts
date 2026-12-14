@@ -483,6 +483,10 @@ function applyActivity(view: ActivityView) {
   else stopActivityFallback();
 }
 
+function maybeStartActivityFallback() {
+  if (activity.unavailable && !activity.needsPermission) startActivityFallback();
+}
+
 function stopActivityFallback() {
   if (activityFallbackTimer !== null) {
     clearInterval(activityFallbackTimer);
@@ -511,6 +515,9 @@ async function pollActivityFallback(seq: number) {
       query: { directory: dir, sessionId: rootId },
     });
     if (seq !== activityFallbackSeq) return;
+    // A session/directory switch may not have emitted a watcher view yet;
+    // never paint the previous chat's runs onto the new one.
+    if (directory !== dir || currentSessionId !== rootId) return;
     const raw = result?.body;
     const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
     if (!data || data.ok === false || !Array.isArray(data.runs)) return;
@@ -711,11 +718,16 @@ host.onDirectory((next) => {
   const normalized = next || null;
   if (normalized === directory) return;
   directory = normalized;
+  // The fallback may have failed to start earlier for lack of a directory;
+  // retry now that one is known (the watcher dedupes repeat views, so it
+  // would not necessarily emit "unavailable" again).
+  maybeStartActivityFallback();
   if (started) void load();
 });
 
 host.onSession((next) => {
   currentSessionId = next?.id ?? null;
+  maybeStartActivityFallback();
 });
 
 host.onReady((context) => {
@@ -736,6 +748,9 @@ host.onReady((context) => {
   } else if (mobileChanged) {
     render();
   }
+  // startActivity() above may have reported unavailable before the
+  // directory was assigned here; retry the fallback with it known.
+  maybeStartActivityFallback();
 });
 
 window.addEventListener('pagehide', () => {

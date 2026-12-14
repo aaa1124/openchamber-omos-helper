@@ -552,6 +552,69 @@ function fallbackRunState(record, active) {
     return "failed";
   return "idle";
 }
+function sessionRecord(entry) {
+  if (!entry || typeof entry.id !== "string")
+    return null;
+  return {
+    id: entry.id,
+    title: typeof entry.title === "string" && entry.title ? entry.title : entry.id,
+    agent: typeof entry.agent === "string" ? entry.agent : null,
+    parentId: typeof entry.parentID === "string" ? entry.parentID : null,
+    outcome: typeof entry.outcome === "string" ? entry.outcome : null,
+    archivedAt: isObject(entry.time) && typeof entry.time.archived === "number" ? entry.time.archived : null
+  };
+}
+async function buildActivityById(sessionId) {
+  const index = await serverGet("/api/openchamber/session-index/children", {});
+  if (!index || !isObject(index.children))
+    return { ok: false, error: "Session not found in directory" };
+  const root = await serverGet(`/api/session/${sessionId}`, {});
+  if (!sessionRecord(root))
+    return { ok: false, error: "Session not found in directory" };
+  const rootDirectory = isObject(root.location) && typeof root.location.directory === "string" ? root.location.directory : null;
+  const activeRaw = rootDirectory ? await serverGet("/api/session/active", { directory: rootDirectory }) : null;
+  const active = isObject(activeRaw) ? activeRaw : {};
+  const children = new Map;
+  for (const [id, meta] of Object.entries(index.children)) {
+    if (!/^ses_[A-Za-z0-9_-]+$/.test(id) || !isObject(meta) || typeof meta.parentID !== "string")
+      continue;
+    const siblings = children.get(meta.parentID) ?? [];
+    siblings.push({ id, archived: meta.archived === true });
+    children.set(meta.parentID, siblings);
+  }
+  const seen = new Set([sessionId]);
+  const descendantIds = [];
+  let frontier = [sessionId];
+  for (let depth = 1;depth <= 8 && frontier.length > 0; depth++) {
+    const next = [];
+    for (const parent of frontier) {
+      for (const child of children.get(parent) ?? []) {
+        if (seen.has(child.id))
+          continue;
+        seen.add(child.id);
+        next.push(child.id);
+        descendantIds.push(child);
+      }
+    }
+    frontier = next;
+  }
+  const toFetch = descendantIds.slice(0, 100);
+  const fetched = await Promise.all(toFetch.map((child) => serverGet(`/api/session/${child.id}`, {})));
+  const runs = [];
+  for (let i = 0;i < toFetch.length; i++) {
+    const record = sessionRecord(fetched[i]);
+    if (!record || record.archivedAt !== null || toFetch[i].archived)
+      continue;
+    runs.push({
+      id: record.id,
+      title: record.title,
+      agent: record.agent,
+      status: fallbackRunState(record, active)
+    });
+  }
+  runs.sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  return { ok: true, runs };
+}
 async function buildActivity(directory, sessionId) {
   if (typeof directory !== "string" || !directory || typeof sessionId !== "string" || !/^ses_[A-Za-z0-9_-]+$/.test(sessionId)) {
     return { ok: false, error: "directory and a valid sessionId are required" };
@@ -565,19 +628,12 @@ async function buildActivity(directory, sessionId) {
   const active = isObject(activeRaw) ? activeRaw : {};
   const records = new Map;
   for (const entry of data) {
-    if (!entry || typeof entry.id !== "string")
-      continue;
-    records.set(entry.id, {
-      id: entry.id,
-      title: typeof entry.title === "string" && entry.title ? entry.title : entry.id,
-      agent: typeof entry.agent === "string" ? entry.agent : null,
-      parentId: typeof entry.parentID === "string" ? entry.parentID : null,
-      outcome: typeof entry.outcome === "string" ? entry.outcome : null,
-      archivedAt: isObject(entry.time) && typeof entry.time.archived === "number" ? entry.time.archived : null
-    });
+    const record = sessionRecord(entry);
+    if (record)
+      records.set(record.id, record);
   }
   if (!records.has(sessionId))
-    return { ok: false, error: "Session not found in directory" };
+    return buildActivityById(sessionId);
   const children = new Map;
   for (const record of records.values()) {
     if (record.parentId === null)
