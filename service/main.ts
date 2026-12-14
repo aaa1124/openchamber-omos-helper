@@ -313,8 +313,11 @@ async function serverCredentials() {
     const raw = fs.readFileSync(path.join(DATA_DIR, 'settings.json'), 'utf8');
     const settings = JSON.parse(raw);
     const port = Number(settings.desktopLocalPort);
-    const token = typeof settings.desktopLocalClientToken === 'string' ? settings.desktopLocalClientToken : '';
-    if (!port || !token) return null;
+    if (!port) return null;
+    // The stored desktop token is optional: the local server answers
+    // unauthenticated loopback requests, and a stale/expired stored token
+    // is rejected with 401 where no token at all would have worked.
+    const token = typeof settings.desktopLocalClientToken === 'string' ? settings.desktopLocalClientToken.trim() : '';
     return { port, token };
   } catch {
     return null;
@@ -329,10 +332,19 @@ async function serverGet(apiPath, query) {
     if (value) url.searchParams.set(key, value);
   }
   try {
-    const response = await fetch(url, {
-      headers: { Authorization: `Bearer ${credentials.token}`, Accept: 'application/json' },
-      signal: AbortSignal.timeout(6000),
-    });
+    const fetchOnce = (withToken) =>
+      fetch(url, {
+        headers: {
+          ...(withToken ? { Authorization: `Bearer ${credentials.token}` } : {}),
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(6000),
+      });
+    let response = await fetchOnce(Boolean(credentials.token));
+    if ((response.status === 401 || response.status === 403) && credentials.token) {
+      await response.body?.cancel().catch(() => {});
+      response = await fetchOnce(false);
+    }
     if (!response.ok) return null;
     const body = await response.json();
     return body && typeof body === 'object' && 'data' in body ? body.data : body;
@@ -591,6 +603,92 @@ function savePreset(body) {
 }
 
 /* ------------------------------------------------------------------ *
+ * /activity (fallback subagent readout for chats)
+ *
+ * The guest workspace API only resolves registered projects/worktrees, so
+ * a no-project chat (its own per-session directory under the chats root)
+ * can never resolve and the status section reports activity unavailable.
+ * For that case the section polls this endpoint, which reads the same
+ * sessions through the local server API: /api/session for the directory
+ * (records carry parentID) and /api/session/active for running/retry.
+ * Waiting-permission/question detail is not available here and degrades
+ * to running, matching the guest watcher's behaviour elsewhere.
+ * ------------------------------------------------------------------ */
+
+function fallbackRunState(record, active) {
+  const live = active && isObject(active[record.id]) ? active[record.id] : null;
+  if (live) return live.type === 'retry' ? 'retrying' : 'running';
+  if (record.outcome === 'succeeded') return 'done';
+  if (record.outcome === 'failed' || record.outcome === 'error') return 'failed';
+  return 'idle';
+}
+
+async function buildActivity(directory, sessionId) {
+  if (
+    typeof directory !== 'string' ||
+    !directory ||
+    typeof sessionId !== 'string' ||
+    !/^ses_[A-Za-z0-9_-]+$/.test(sessionId)
+  ) {
+    return { ok: false, error: 'directory and a valid sessionId are required' };
+  }
+  const [data, activeRaw] = await Promise.all([
+    serverGet('/api/session', { directory, limit: '200' }),
+    serverGet('/api/session/active', { directory }),
+  ]);
+  if (!Array.isArray(data)) return { ok: false, error: 'OpenChamber API unavailable' };
+  const active = isObject(activeRaw) ? activeRaw : {};
+
+  const records = new Map();
+  for (const entry of data) {
+    if (!entry || typeof entry.id !== 'string') continue;
+    records.set(entry.id, {
+      id: entry.id,
+      title: typeof entry.title === 'string' && entry.title ? entry.title : entry.id,
+      agent: typeof entry.agent === 'string' ? entry.agent : null,
+      parentId: typeof entry.parentID === 'string' ? entry.parentID : null,
+      outcome: typeof entry.outcome === 'string' ? entry.outcome : null,
+      archivedAt:
+        isObject(entry.time) && typeof entry.time.archived === 'number' ? entry.time.archived : null,
+    });
+  }
+  if (!records.has(sessionId)) return { ok: false, error: 'Session not found in directory' };
+
+  const children = new Map();
+  for (const record of records.values()) {
+    if (record.parentId === null) continue;
+    const siblings = children.get(record.parentId) ?? [];
+    siblings.push(record);
+    children.set(record.parentId, siblings);
+  }
+
+  const seen = new Set([sessionId]);
+  const runs = [];
+  let frontier = [sessionId];
+  for (let depth = 1; depth <= 8 && frontier.length > 0; depth++) {
+    const next = [];
+    for (const parent of frontier) {
+      for (const record of children.get(parent) ?? []) {
+        if (seen.has(record.id)) continue;
+        seen.add(record.id);
+        next.push(record.id);
+        if (record.archivedAt === null) {
+          runs.push({
+            id: record.id,
+            title: record.title,
+            agent: record.agent,
+            status: fallbackRunState(record, active),
+          });
+        }
+      }
+    }
+    frontier = next;
+  }
+  runs.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  return { ok: true, runs };
+}
+
+/* ------------------------------------------------------------------ *
  * HTTP
  * ------------------------------------------------------------------ */
 
@@ -647,6 +745,14 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && url.pathname === '/status') {
       send(res, 200, await buildStatus(url.searchParams.get('directory') || undefined));
+      return;
+    }
+    if (req.method === 'GET' && url.pathname === '/activity') {
+      send(
+        res,
+        200,
+        await buildActivity(url.searchParams.get('directory') || '', url.searchParams.get('sessionId') || ''),
+      );
       return;
     }
     if (req.method === 'POST' && url.pathname === '/save') {

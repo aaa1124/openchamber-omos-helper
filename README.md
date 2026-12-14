@@ -85,9 +85,16 @@ icon.svg
 
 The service reads the model registry and effective agent models from the local
 OpenChamber API through `~/.config/openchamber/settings.json`
-(`desktopLocalPort`, `desktopLocalClientToken`). If that is unavailable the
-editor still works, with free-text model fields, and the Work Status section
-reports running models as unavailable.
+(`desktopLocalPort`, and `desktopLocalClientToken` when present; a stored
+token the server rejects is retried without one, since a stale token answers
+401 where no token works). If that is unavailable the editor still works,
+with free-text model fields, and the Work Status section reports running
+models as unavailable.
+
+Live subagents come from the guest workspace API for registered projects.
+No-project chats have no project for that API to resolve, so there the
+section falls back to polling the service's `/activity` endpoint, which
+reads the directory's sessions through the local API instead.
 
 ## License
 

@@ -94,6 +94,9 @@ let activity: ActivityView = { runs: [], unavailable: false, needsPermission: fa
 let activityStarted = false;
 let stopActivity: (() => void) | null = null;
 let renderReady = false;
+let currentSessionId: string | null = null;
+let activityFallbackTimer: ReturnType<typeof setInterval> | null = null;
+let activityFallbackSeq = 0;
 
 let agentRows: AgentRowView[] = [];
 const runNodes = new Map<string, RunNode>();
@@ -473,6 +476,59 @@ function applyActivity(view: ActivityView) {
     needsPermission: view.needsPermission === true,
   };
   if (renderReady) renderActivity();
+  // The guest workspace watcher cannot resolve no-project chats (their
+  // per-session directory belongs to no registered project), so it reports
+  // unavailable there. Poll the local service for those instead.
+  if (activity.unavailable && !activity.needsPermission) startActivityFallback();
+  else stopActivityFallback();
+}
+
+function stopActivityFallback() {
+  if (activityFallbackTimer !== null) {
+    clearInterval(activityFallbackTimer);
+    activityFallbackTimer = null;
+  }
+  activityFallbackSeq += 1;
+}
+
+function startActivityFallback() {
+  if (activityFallbackTimer !== null || !directory || !currentSessionId) return;
+  const seq = (activityFallbackSeq += 1);
+  void pollActivityFallback(seq);
+  activityFallbackTimer = setInterval(() => {
+    void pollActivityFallback(seq);
+  }, 3000);
+}
+
+async function pollActivityFallback(seq: number) {
+  const dir = directory;
+  const rootId = currentSessionId;
+  if (!dir || !rootId) return;
+  try {
+    const result: any = await host.serviceRequest({
+      method: 'GET',
+      path: '/activity',
+      query: { directory: dir, sessionId: rootId },
+    });
+    if (seq !== activityFallbackSeq) return;
+    const raw = result?.body;
+    const data = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    if (!data || data.ok === false || !Array.isArray(data.runs)) return;
+    const runs: SubagentRun[] = data.runs
+      .filter((run: any) => run && typeof run.id === 'string' && run.id.length > 0 && typeof run.status === 'string')
+      .map((run: any) => ({
+        id: run.id,
+        title: typeof run.title === 'string' && run.title ? run.title : run.id,
+        agent: typeof run.agent === 'string' ? run.agent : null,
+        status: run.status as RunState,
+      }));
+    const next: ActivityView = { runs, unavailable: false, needsPermission: false };
+    if (JSON.stringify(activity) === JSON.stringify(next)) return;
+    activity = next;
+    if (renderReady) renderActivity();
+  } catch {
+    /* local service unreachable: keep the unavailable note and retry next tick */
+  }
 }
 
 function startActivity() {
@@ -494,6 +550,7 @@ function stopWatchingActivity() {
   stopActivity?.();
   stopActivity = null;
   activityStarted = false;
+  stopActivityFallback();
 }
 
 async function openRun(runId: string) {
@@ -657,12 +714,17 @@ host.onDirectory((next) => {
   if (started) void load();
 });
 
+host.onSession((next) => {
+  currentSessionId = next?.id ?? null;
+});
+
 host.onReady((context) => {
   applyHostReady(context, document.documentElement);
   const nextMobile = context.device ? context.device.formFactor !== 'desktop' : false;
   const mobileChanged = nextMobile !== isMobile;
   isMobile = nextMobile;
   const nextDirectory = context.directory || null;
+  currentSessionId = context.session?.id ?? null;
   startActivity();
   if (!started) {
     started = true;
